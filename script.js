@@ -2,12 +2,15 @@ const canvas = document.getElementById("tree");
 const ctx = canvas.getContext("2d");
 
 const totalRows = 50;
-const totalCols = 2 * totalRows - 1;   // widest row, in characters
+const totalCols = 2 * totalRows - 1;   // canvas width, in characters
 
 const fontSize = 12;
 const lineHeight = fontSize * 1.1;
 
 const characters = ["@", "^", "#", "V", "W", "*", "M", "&", "P", "(", ")"];
+
+// Tree shape
+const treeWidth = 0.6;          // width of the tree relative to the canvas (1 = full width, lower = slimmer)
 
 // 3D settings
 const tilt = 0.2;               // camera looking down on the tree
@@ -18,10 +21,34 @@ const ringDensity = 1;          // characters per ring, 1 = normal (lower, e.g. 
 
 // Spawn-in effect
 const growTime = 3000;          // ms for the growth to sweep down the tree
-const spawnJitter = 700;        // random extra delay per character, in ms (higher = more scattered)
+const spawnJitter = 700;        // random extra delay per character, in ms
 const whiteTime = 600;          // ms each character stays white before turning to its real colour
 const growFromTop = true;       // false = grows upward from the bottom
 const starDelay = 300;          // ms after the tree finishes before the star appears
+
+// Presents
+const presentCount = 10;         // how many presents fall
+const presentDelay = 500;       // ms after the star has finished before the first one drops
+const presentStagger = 350;     // ms between each present dropping
+const presentGravity = 0.0022;  // px per ms squared (bigger = falls faster)
+const presentBounce = 0.3;      // 0 = no bounce, 0.5 = very bouncy
+const presentSizes = [7, 8, 9]; // cube sizes in characters (one is picked per present)
+const presentRingScale = 0.82;  // size of the ring the presents orbit on (1 = canvas edge). Keep it above the tree's treeWidth
+const presentRingJitter = 0.08; // random in/out variation in ring size
+const presentDirection = 1;     // 1 = turns with the tree, -1 = reverses the presents only
+const presentHues = [0, 210, 290, 140, 25, 330];
+
+// Wrapping paper patterns: each returns the character for a given row and column
+const presentPatterns = [
+  (r, c) => ((r + c) % 2 ? "o" : "."),       // polka dots
+  (r, c) => ((r + c) % 3 === 0 ? "/" : "'"), // diagonal stripes
+  (r, c) => ((r + c) % 2 ? "#" : "+"),       // checkers
+  (r, c) => ((r + c) % 2 ? "*" : "."),       // stars
+];
+
+// Light direction for the cubes (x = right, z = towards the viewer)
+const lightX = -0.6;
+const lightZ = 0.8;
 
 // Performance
 const LEVELS = 10;              // shading/squash steps (lower = smaller atlas, more banding)
@@ -48,13 +75,20 @@ const ornamentHues = [0, 210, 290, 45];   // red, blue, purple, yellow
 ctx.font = `${fontSize}px monospace`;
 const charWidth = ctx.measureText("M").width;
 
+// work out how much room the presents need below the tree
+const treeBaseR = (totalRows - 0.5) * charWidth * treeWidth;           // radius of the tree's base, px
+const presentRingR = (totalRows - 0.5) * charWidth * presentRingScale; // radius of the presents' ring, px
+const cubeMax = Math.max(...presentSizes) * charWidth;
+const presentRows = Math.ceil(((presentRingR * (1 + presentRingJitter) + cubeMax * 0.71 - treeBaseR) * tilt) / lineHeight) + 1;
+
 // size the canvas, then set the font again (resizing resets it)
 canvas.width = Math.ceil(charWidth * totalCols);
-canvas.height = Math.ceil(lineHeight * (totalRows + starRows + 1));
+canvas.height = Math.ceil(lineHeight * (totalRows + starRows + 1 + presentRows));
 ctx.imageSmoothingEnabled = false;
 
 const centerX = (totalRows - 0.5) * charWidth;
 const topOffset = starRows * lineHeight;
+const treeBottom = topOffset + totalRows * lineHeight;
 
 // ---- Sprite atlas: every character/colour/shade is drawn once up front ----
 
@@ -136,7 +170,7 @@ const tmp = { cos: [], sin: [], r: [], y: [], tilt: [], src: [], white: [], spaw
 
 function generateTree() {
   for (let row = 0; row < totalRows; row++) {
-    const R = row + 0.5;
+    const R = (row + 0.5) * treeWidth;                        // ring radius in characters
     const count = Math.max(3, Math.round(2 * Math.PI * R * ringDensity));
 
     // how far through the growth this row spawns (0 to 1)
@@ -187,6 +221,232 @@ const pSpawn = Float32Array.from(tmp.spawn);
 
 // the star pops in once the tree has finished growing
 const starSpawn = growTime + spawnJitter + starDelay;
+
+// the presents start dropping once the star has finished its white flash
+const presentsStart = starSpawn + whiteTime + presentDelay;
+
+// ---- The tree's outline, used to hide presents that are behind it ----
+
+const treeShape = new Path2D();
+{
+  const pad = charWidth / 2;
+  const rowR = row => (row + 0.5) * charWidth * treeWidth;
+
+  // the edge of the cone at a given row (where the ring is at its side, z = 0)
+  const edgeX = row => rowR(row) + pad;
+  const edgeY = row => topOffset + row * lineHeight - rowR(row) * tilt + lineHeight;
+
+  treeShape.moveTo(centerX, topOffset);
+  for (let row = 0; row < totalRows; row++) treeShape.lineTo(centerX + edgeX(row), edgeY(row));
+
+  // curved bottom edge: the front of the base ring is the lowest point
+  const steps = 24;
+  for (let k = 0; k <= steps; k++) {
+    const a = Math.PI / 2 - (Math.PI * k) / steps;
+    treeShape.lineTo(centerX + (treeBaseR + pad) * Math.sin(a), treeBottom + (Math.cos(a) - 1) * treeBaseR * tilt);
+  }
+
+  for (let row = totalRows - 1; row >= 0; row--) treeShape.lineTo(centerX - edgeX(row), edgeY(row));
+  treeShape.closePath();
+}
+
+// ---- Presents (3D cubes) ----
+
+// Draws the textures for one cube once: a side face, a lid and an upright bow
+function makePresent() {
+  const cols = presentSizes[randInt(presentSizes.length)];   // cube size in characters
+  const S = Math.round(cols * charWidth);                    // cube edge length in px
+  const rows = Math.max(3, Math.floor(S / lineHeight));
+  const colW = S / cols;
+  const rowH = S / rows;
+
+  const hue = presentHues[randInt(presentHues.length)];
+  const ribbon = Math.random() < 0.5 ? "hsl(48, 100%, 65%)" : "hsl(0, 0%, 92%)";
+  const pattern = presentPatterns[randInt(presentPatterns.length)];
+
+  // ribbon runs down the middle: two columns wide on even sizes, one on odd sizes
+  const ribbonCols = cols % 2 === 0 ? [cols / 2 - 1, cols / 2] : [(cols - 1) / 2];
+
+  const make = (w, h) => {
+    const cv = document.createElement("canvas");
+    cv.width = w;
+    cv.height = h;
+    const c = cv.getContext("2d");
+    c.font = `${fontSize}px monospace`;
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+    return [cv, c];
+  };
+
+  // side face (all four sides of the cube use this)
+  const [sideImg, sc] = make(S, S);
+  sc.fillStyle = `hsl(${hue}, 70%, 22%)`;         // dark backing so the face looks solid
+  sc.fillRect(0, 0, S, S);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      let ch = pattern(r, c);
+      let color = `hsl(${hue}, 80%, 55%)`;
+
+      if (r === 0) { ch = "="; color = `hsl(${hue}, 80%, 70%)`; }   // lid rim
+      if (ribbonCols.includes(c)) { ch = r === 0 ? "H" : "|"; color = ribbon; }
+
+      sc.fillStyle = color;
+      sc.fillText(ch, (c + 0.5) * colW, (r + 0.5) * rowH);
+    }
+  }
+
+  // lid (top face), with the ribbon crossing over it
+  const [lidImg, lc] = make(S, S);
+  lc.fillStyle = `hsl(${hue}, 80%, 62%)`;
+  lc.fillRect(0, 0, S, S);
+  lc.fillStyle = `hsl(${hue}, 80%, 45%)`;
+  for (let r = 0; r < cols; r++) {
+    for (let c = 0; c < cols; c++) {
+      if ((r + c) % 2 === 0) lc.fillText("+", (c + 0.5) * colW, (r + 0.5) * colW);
+    }
+  }
+  lc.fillStyle = ribbon;
+  const bandW = colW * ribbonCols.length;
+  lc.fillRect((S - bandW) / 2, 0, bandW, S);
+  lc.fillRect(0, (S - bandW) / 2, S, bandW);
+
+  // bow, drawn upright on top of the lid
+  const bowW = Math.ceil(6 * charWidth) + 2;
+  const bowH = Math.ceil(2 * lineHeight) + 2;
+  const [bowImg, bc] = make(bowW, bowH);
+  bc.fillStyle = ribbon;
+  bc.fillText("(@^@)", bowW / 2, lineHeight * 0.5 + 1);
+  bc.fillText("\\|/", bowW / 2, lineHeight * 1.5 + 1);
+
+  return { sideImg, lidImg, bowImg, bowW, bowH, S };
+}
+
+// The presents stand on the same ground plane as the tree's base ring,
+// so the ring is centred on the tree's trunk and sits outside the tree.
+const groundCenter = treeBottom - treeBaseR * tilt;
+const dropHeight = canvas.height;                                   // starts above the top of the canvas
+const fallTime = Math.sqrt((2 * dropHeight) / presentGravity);
+
+const presents = [];
+
+function buildPresents() {
+  // random drop order, so they don't fall strictly one after another around the ring
+  const order = Array.from({ length: presentCount }, (_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = randInt(i + 1);
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+
+  const startAngle = Math.random() * 2 * Math.PI;
+
+  for (let i = 0; i < presentCount; i++) {
+    const p = makePresent();
+
+    // evenly spaced around the tree, each with a little wobble
+    p.angle = startAngle + (i / presentCount) * 2 * Math.PI + (Math.random() - 0.5) * 0.4;
+    p.ring = presentRingR * (1 + (Math.random() - 0.5) * 2 * presentRingJitter);
+    p.yaw = Math.random() * 2 * Math.PI;      // which way the cube is facing to start with
+    p.start = presentsStart + order[i] * presentStagger + Math.random() * 200;
+
+    // per-frame values, filled in by updatePresents
+    p.on = false;
+    p.z = 1;
+    p.off = 0;
+
+    presents.push(p);
+  }
+}
+
+buildPresents();
+
+// Height above the landing spot (0 = resting, negative = in the air): falls under gravity, then bounces
+function presentOffset(t) {
+  if (t < fallTime) return -dropHeight + 0.5 * presentGravity * t * t;
+
+  t -= fallTime;
+  let v = presentGravity * fallTime * presentBounce;   // speed leaving the ground
+  for (let b = 0; b < 3; b++) {
+    const dur = (2 * v) / presentGravity;
+    if (t < dur) return -(v * t - 0.5 * presentGravity * t * t);
+    t -= dur;
+    v *= presentBounce;
+  }
+  return 0;
+}
+
+function updatePresents(elapsed) {
+  for (const p of presents) {
+    const t = elapsed - p.start;
+    p.on = t >= 0;
+    if (!p.on) continue;
+
+    p.z = Math.cos(p.angle + presentDirection * spin);   // same maths as the tree: angle + spin
+    p.off = presentOffset(t);
+  }
+
+  presents.sort((a, b) => a.z - b.z);       // farthest first, so nearer ones cover farther ones
+}
+
+// Draws one cube: the faces turned towards us, the lid, then the bow
+function drawCube(p) {
+  const a = p.angle + presentDirection * spin;
+  const xc = centerX + p.ring * Math.sin(a);       // cube centre on the ground plane
+  const zc = p.ring * Math.cos(a);
+
+  // the cube turns with the tree (a rigid spin, so its yaw changes by the same angle)
+  const th = p.yaw - presentDirection * spin;
+  const c = Math.cos(th);
+  const s = Math.sin(th);
+
+  const S = p.S;
+  const h = S / 2;
+  const top = groundCenter + p.off - S;            // screen y of the cube's top edge, before depth
+
+  // outward normals of the four sides (x, z)
+  const normals = [[c, s], [-s, c], [-c, -s], [s, -c]];
+
+  for (const [nx, nz] of normals) {
+    if (nz <= 0.001) continue;                     // facing away from us
+
+    // left-to-right direction along this face, as seen from outside
+    const tx = nz;
+    const tz = -nx;
+
+    // top-left corner of the face
+    const x = xc + h * nx - h * tx;
+    const z = zc + h * nz - h * tz;
+
+    ctx.setTransform(tx, tz * tilt, 0, 1, x, top + z * tilt);
+    ctx.drawImage(p.sideImg, 0, 0);
+
+    // darker when turned away from the light
+    const lit = nx * lightX + nz * lightZ;
+    ctx.fillStyle = `rgba(0,0,0,${0.5 - 0.4 * (lit * 0.5 + 0.5)})`;
+    ctx.fillRect(0, 0, S, S);
+  }
+
+  // lid: a square lying flat, so it is skewed and squashed by the tilt
+  const x0 = xc + h * (s - c);
+  const z0 = zc - h * (s + c);
+  ctx.setTransform(c, s * tilt, -s, c * tilt, x0, top + z0 * tilt);
+  ctx.drawImage(p.lidImg, 0, 0);
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  // bow, upright on the middle of the lid
+  const by = top + zc * tilt;
+  ctx.drawImage(p.bowImg, Math.round(xc - p.bowW / 2), Math.round(by - p.bowH + 4));
+}
+
+// front = false draws the presents behind the tree, front = true draws those in front of it
+function drawPresents(front) {
+  ctx.imageSmoothingEnabled = true;     // smooth the skewed faces
+  for (const p of presents) {
+    if (!p.on || (p.z >= 0) !== front) continue;
+    drawCube(p);
+  }
+  ctx.imageSmoothingEnabled = false;
+}
 
 // ---- Star generation ----
 
@@ -261,6 +521,18 @@ function drawStar(elapsed) {
 function drawTree(elapsed) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+  // 1. presents on the far side of the ring
+  updatePresents(elapsed);
+  drawPresents(false);
+
+  // 2. cut out the tree's outline, so those presents are properly hidden behind the tree
+  //    (only the parts poking out past its sides stay visible)
+  ctx.globalCompositeOperation = "destination-out";
+  ctx.fillStyle = "#000";
+  ctx.fill(treeShape);
+  ctx.globalCompositeOperation = "source-over";
+
+  // 3. star and tree
   drawStar(elapsed);
 
   // one trig call per frame instead of one per character
@@ -286,6 +558,9 @@ function drawTree(elapsed) {
 
     ctx.drawImage(atlas, level * spriteW, sy, spriteW, spriteH, (x + 0.5) | 0, (y + 0.5) | 0, spriteW, spriteH);
   }
+
+  // 4. presents on the near side, drawn over the tree
+  drawPresents(true);
 }
 
 // ---- Loop ----
@@ -306,7 +581,7 @@ function frame(now) {
   drawTree(now - startTime);
 }
 
-// tap or click the tree to replay the spawn-in
+// tap or click the tree to replay the whole sequence (tree, star, then presents)
 canvas.addEventListener("click", () => {
   startTime = performance.now();
 });
