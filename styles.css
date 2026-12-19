@@ -7,6 +7,7 @@
 body{
     top: 100svh;
     width: 100svh;
+    background-color: black;
 }
 
 #tree{
