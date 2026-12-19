@@ -9,79 +9,163 @@ const lineHeight = fontSize * 1.1;
 
 const characters = ["@", "^", "#", "V", "W", "*", "M", "&", "P", "(", ")"];
 
+// 3D settings
+const tilt = 0.2;               // camera looking down on the tree
+const spinSpeed = 0.04;         // radians per frame (at the target frame rate)
+const frameDelay = 50;          // target ms per frame (50 = 20fps, 33 = 30fps)
+const minSquash = 0.35;         // how narrow characters get at the sides of the cone
+const ringDensity = 1;          // characters per ring, 1 = normal (lower, e.g. 0.8, = faster)
+
+// Performance
+const LEVELS = 10;              // shading/squash steps (lower = smaller atlas, more banding)
+
 // The star
-const starRadius = lineHeight * 3.5;                       // outer radius in pixels (size of the star)
-const starInnerRatio = 0.45;                               // inner radius / outer radius (lower = pointier)
+const starRadius = lineHeight * 3.5;
+const starInnerRatio = 0.45;
 const starPoints = 5;
 const starChar = "*";
-const starColor = "gold";
-const starRows = Math.ceil(starRadius * 1.81 / lineHeight); // rows needed above the tree
+const starLayers = 3;
+const starLayerGap = 0.8;
+const starRows = Math.ceil(starRadius * 1.81 / lineHeight);
+
+// The tinsel
+const tinselTotal = 3;
+const tinselTurns = 1.5;
+const tinselThickness = 1.5;
+
+// Ornaments
+const ornamentChance = 0.025;
+const ornamentHues = [0, 210, 290, 45];   // red, blue, purple, yellow
 
 // font must be set before measuring
 ctx.font = `${fontSize}px monospace`;
 const charWidth = ctx.measureText("M").width;
 
-// size the canvas (extra rows on top for the star), then set the font again
+// size the canvas, then set the font again (resizing resets it)
 canvas.width = Math.ceil(charWidth * totalCols);
-canvas.height = Math.ceil(lineHeight * (totalRows + starRows));
-ctx.font = `${fontSize}px monospace`;
-ctx.textAlign = "left";
-ctx.textBaseline = "top";
+canvas.height = Math.ceil(lineHeight * (totalRows + starRows + 1));
+ctx.imageSmoothingEnabled = false;
 
-let tree = Array(totalRows).fill("");
+const centerX = (totalRows - 0.5) * charWidth;
+const topOffset = starRows * lineHeight;
 
-// The tinsel
-const tinselTotal = 5;                          // roughly how many strands are on the tree at once
-const tinselThickness = 2;                    // thickness in rows
-const tinselSlope = 0.15;                       // rows dropped per column (0 = flat, bigger = steeper)
-const tinselGap = totalRows / tinselTotal;      // vertical distance between strands
-const tinselColor = "gold";
+// ---- Sprite atlas: every character/colour/shade is drawn once up front ----
 
-let tinselPhase = 0;
+const nChars = characters.length;
+const ornamentDef = 2 * nChars;                       // ornaments follow leaves and tinsel
+const starDef = ornamentDef + ornamentHues.length;    // star is the last sprite
+const totalDefs = starDef + 1;
 
-function getSpaces(row) {
-  return totalRows - row - 1;
+const spriteW = Math.ceil(charWidth) + 4;
+const spriteH = Math.ceil(fontSize * 1.4);
+
+function defChar(def) {
+  if (def < nChars) return characters[def];
+  if (def < 2 * nChars) return characters[def - nChars];
+  if (def < starDef) return "o";
+  return starChar;
 }
 
-function decideCharacter(row, col) {
-  return characters[Math.floor(Math.random() * characters.length)];
+function defColor(def, z) {
+  if (def < nChars) return `hsl(125, 65%, ${8 + 38 * z}%)`;
+  if (def < 2 * nChars) return `hsl(48, 100%, ${30 + 35 * z}%)`;
+  if (def < starDef) return `hsl(${ornamentHues[def - ornamentDef]}, 85%, ${30 + 30 * z}%)`;
+  return `hsl(48, 100%, ${55 + 15 * z}%)`;
 }
+
+const atlas = document.createElement("canvas");
+atlas.width = spriteW * LEVELS;
+atlas.height = spriteH * totalDefs;
+const actx = atlas.getContext("2d");
+actx.font = `${fontSize}px monospace`;
+actx.textAlign = "center";
+actx.textBaseline = "top";
+
+for (let def = 0; def < totalDefs; def++) {
+  for (let level = 0; level < LEVELS; level++) {
+    const z = 0.1 + (0.9 * level) / (LEVELS - 1);          // 0.1 (side) to 1 (front)
+    const squash = minSquash + (1 - minSquash) * z;
+    actx.setTransform(squash, 0, 0, 1, level * spriteW + spriteW / 2, def * spriteH);
+    actx.fillStyle = defColor(def, z);
+    actx.fillText(defChar(def), 0, 0);
+  }
+}
+
+// ---- Build the tree as points on a cone ----
+
+let spin = 0;
+
+function angleDiff(a, b) {
+  let d = (a - b) % (2 * Math.PI);
+  if (d > Math.PI) d -= 2 * Math.PI;
+  if (d < -Math.PI) d += 2 * Math.PI;
+  return d;
+}
+
+function isTinselAt(row, count, angle) {
+  const rowsPerTurn = totalRows / tinselTurns;
+  const spiralAngle = (2 * Math.PI * row) / rowsPerTurn;
+  const half = Math.max((Math.PI * tinselThickness) / rowsPerTurn, Math.PI / count);
+
+  for (let k = 0; k < tinselTotal; k++) {
+    const strandAngle = spiralAngle + (k * 2 * Math.PI) / tinselTotal;
+    if (Math.abs(angleDiff(angle, strandAngle)) < half) return true;
+  }
+  return false;
+}
+
+const randInt = n => Math.floor(Math.random() * n);
+
+// Everything that never changes is worked out once and stored in flat arrays
+const tmp = { cos: [], sin: [], r: [], y: [], tilt: [], src: [] };
 
 function generateTree() {
   for (let row = 0; row < totalRows; row++) {
-    const width = 2 * row + 1;
-    for (let i = 0; i < width; i++) {
-      tree[row] += decideCharacter(row, i);
+    const R = row + 0.5;
+    const count = Math.max(3, Math.round(2 * Math.PI * R * ringDensity));
+
+    for (let n = 0; n < count; n++) {
+      const angle = (n / count) * 2 * Math.PI;
+      const tinsel = isTinselAt(row, count, angle);
+      const ornament = !tinsel && Math.random() < ornamentChance;
+
+      let def;
+      if (tinsel) def = nChars + randInt(nChars);
+      else if (ornament) def = ornamentDef + randInt(ornamentHues.length);
+      else def = randInt(nChars);
+
+      tmp.cos.push(Math.cos(angle));
+      tmp.sin.push(Math.sin(angle));
+      tmp.r.push(R * charWidth);
+      tmp.y.push(topOffset + row * lineHeight);
+      tmp.tilt.push(R * charWidth * tilt);
+      tmp.src.push(def * spriteH);
     }
   }
 }
 
-function rotateTree() {
-  for (let i = 0; i < tree.length; ++i) {
-    tree[i] = tree[i].slice(1) + tree[i][0];
-  }
-}
+generateTree();
 
-// column = screen column. Strands are straight lines: row = slope * column + offset
-function isTinsel(row, column) {
-  const m = (((row - tinselSlope * column - tinselPhase) % tinselGap) + tinselGap) % tinselGap;
-  return m < tinselThickness;
-}
+const pointCount = tmp.cos.length;
+const pCos = Float32Array.from(tmp.cos);
+const pSin = Float32Array.from(tmp.sin);
+const pR = Float32Array.from(tmp.r);
+const pY = Float32Array.from(tmp.y);
+const pTilt = Float32Array.from(tmp.tilt);
+const pSrc = Uint16Array.from(tmp.src);
 
 // ---- Star generation ----
 
-// Corner points of the star polygon, alternating outer and inner
 function starPolygon(cx, cy) {
   const pts = [];
   for (let k = 0; k < starPoints * 2; k++) {
     const radius = k % 2 === 0 ? starRadius : starRadius * starInnerRatio;
-    const angle = -Math.PI / 2 + (k * Math.PI) / starPoints;   // start pointing straight up
+    const angle = -Math.PI / 2 + (k * Math.PI) / starPoints;
     pts.push([cx + radius * Math.cos(angle), cy + radius * Math.sin(angle)]);
   }
   return pts;
 }
 
-// Ray casting: is the point inside the polygon?
 function insidePolygon(x, y, poly) {
   let inside = false;
   for (let a = 0, b = poly.length - 1; a < poly.length; b = a++) {
@@ -94,58 +178,90 @@ function insidePolygon(x, y, poly) {
   return inside;
 }
 
-// Work out once which character cells are part of the star
 function buildStar() {
-  const cx = (totalRows - 1 + 0.5) * charWidth;   // centered over the tree's top character
-  const cy = starRadius;                           // top point touches the top of the canvas
-  const poly = starPolygon(cx, cy);
+  const poly = starPolygon(centerX, starRadius);
+  const pts = [];
 
-  const cells = [];
   for (let r = 0; r < starRows; r++) {
     for (let c = 0; c < totalCols; c++) {
-      // test the center of each character cell
-      if (insidePolygon((c + 0.5) * charWidth, (r + 0.5) * lineHeight, poly)) {
-        cells.push([r, c]);
+      const px = (c + 0.5) * charWidth;
+      if (!insidePolygon(px, (r + 0.5) * lineHeight, poly)) continue;
+
+      for (let layer = 0; layer < starLayers; layer++) {
+        const lz = (layer - (starLayers - 1) / 2) * starLayerGap * charWidth;
+        pts.push({ lx: px - centerX, y: r * lineHeight, lz, x: 0, depth: 0 });
       }
     }
   }
-  return cells;
+  return pts;
 }
 
-const starCells = buildStar();
+const starPts = buildStar();
+const byDepth = (a, b) => a.depth - b.depth;
 
 function drawStar() {
-  ctx.fillStyle = starColor;
-  for (const [r, c] of starCells) {
-    ctx.fillText(starChar, c * charWidth, r * lineHeight);
+  const cosA = Math.cos(spin);
+  const sinA = Math.sin(spin);
+
+  for (const p of starPts) {
+    p.x = centerX + p.lx * cosA + p.lz * sinA;
+    p.depth = -p.lx * sinA + p.lz * cosA;   // bigger = closer to the viewer
+  }
+  starPts.sort(byDepth);                    // back to front, in place
+
+  const level = Math.min(LEVELS - 1, (Math.abs(cosA) * LEVELS) | 0);
+  const sx = level * spriteW;
+  const sy = starDef * spriteH;
+  const halfW = spriteW / 2;
+
+  for (const p of starPts) {
+    ctx.drawImage(atlas, sx, sy, spriteW, spriteH, Math.round(p.x - halfW), Math.round(p.y), spriteW, spriteH);
   }
 }
+
+// ---- Drawing ----
 
 function drawTree() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
   drawStar();
 
-  for (let row = 0; row < totalRows; ++row) {
-    const leftPad = getSpaces(row);
-    const width = tree[row].length;
+  // one trig call per frame instead of one per character
+  const cs = Math.cos(spin);
+  const ss = Math.sin(spin);
+  const halfW = spriteW / 2;
 
-    for (let i = 0; i < width; ++i) {
-      const column = leftPad + i;
-      const x = column * charWidth;
-      const y = (row + starRows) * lineHeight;   // shifted down below the star
+  for (let i = 0; i < pointCount; i++) {
+    const z = pCos[i] * cs - pSin[i] * ss;     // cos(angle + spin)
+    if (z <= 0.02) continue;                   // hidden behind the cone
 
-      ctx.fillStyle = isTinsel(row, column) ? tinselColor : "green";
-      ctx.fillText(tree[row][i], x, y);
-    }
+    const s = pSin[i] * cs + pCos[i] * ss;     // sin(angle + spin)
+    const x = centerX + pR[i] * s - halfW;
+    const y = pY[i] + (z - 1) * pTilt[i];
+
+    let level = (z * LEVELS) | 0;
+    if (level >= LEVELS) level = LEVELS - 1;
+
+    ctx.drawImage(atlas, level * spriteW, pSrc[i], spriteW, spriteH, (x + 0.5) | 0, (y + 0.5) | 0, spriteW, spriteH);
   }
 }
 
-generateTree();
-drawTree();
+// ---- Loop ----
 
-setInterval(() => {
-  rotateTree();
-  tinselPhase += tinselSlope;   // characters move 1 column left per tick, so the lines slide left too
+let last = 0;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+
+  const dt = now - last;
+  if (dt < frameDelay - 4) return;       // cap the frame rate (the -4 absorbs timing jitter)
+  last = now;
+
+  // spin by elapsed time, so the speed stays the same even if frames get dropped
+  spin -= spinSpeed * Math.min(dt, 200) / frameDelay;
+  if (spin < -2 * Math.PI) spin += 2 * Math.PI;
   drawTree();
-}, 150);
+}
+
+drawTree();
+requestAnimationFrame(frame);
